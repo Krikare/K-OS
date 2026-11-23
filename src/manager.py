@@ -1,10 +1,21 @@
 """Connect to the worker and exchange a greeting."""
 
 import socket
+import sys
 
 
-HOST = "127.0.0.1"
+DEFAULT_HOST = "192.168.252.3"
 PORT = 5050
+
+
+def worker_host_from_arguments():
+    """Return the worker address. An extra argument selects a different worker."""
+    if len(sys.argv) == 1:
+        return DEFAULT_HOST
+    if len(sys.argv) == 2:
+        return sys.argv[1]
+    print("Usage: python3 src/manager.py [worker-address]")
+    raise SystemExit(1)
 
 
 def receive_message(connection):
@@ -32,12 +43,13 @@ def receive_message(connection):
 
 
 def main():
+    worker_host = worker_host_from_arguments()
     print("KOS manager")
     client_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     client_socket.settimeout(5)
     try:
-        client_socket.connect((HOST, PORT))
-        print(f"Connected to {HOST}:{PORT}")
+        client_socket.connect((worker_host, PORT))
+        print(f"Connected to {worker_host}:{PORT}")
         client_socket.sendall("Hello Worker\n".encode("utf-8"))
         print("Sent: Hello Worker")
         reply = receive_message(client_socket)
@@ -45,7 +57,8 @@ def main():
     except KeyboardInterrupt:
         print("\nManager stopped.")
     except ConnectionRefusedError:
-        print("Could not connect. Start the worker first in another terminal:")
+        print(f"Could not connect to {worker_host}:{PORT}.")
+        print("Start the worker first, on the worker machine:")
         print("python3 src/worker.py")
         raise SystemExit(1)
     except TimeoutError:
