@@ -1,6 +1,7 @@
-"""Newline-delimited JSON messages for one Manager and Worker conversation.
+"""Newline-delimited JSON messages for Worker registration.
 
-TCP can deliver a message in pieces, or deliver two messages in one read.
+The Worker sends register. The Manager replies with register_ack.
+TCP can deliver one message in pieces, or two messages in one read.
 MessageReader keeps the extra bytes so the next read starts where the last
 line ended.
 """
@@ -112,15 +113,6 @@ def decode_message(line):
     if not isinstance(message, dict):
         raise ProtocolError("The message was not a JSON object.")
     return message
-
-
-def validate_register_request(message):
-    """Check the Manager's first message before the Worker collects its facts."""
-    if not isinstance(message, dict):
-        raise ProtocolError("The message was not a JSON object.")
-    if message.get("type") != "register_request":
-        raise ProtocolError("The first message must have type register_request.")
-    _require_supported_version(message)
 
 
 def validate_registration(message):
