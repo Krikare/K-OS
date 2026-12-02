@@ -123,6 +123,43 @@ def read_cpu_core_count():
     return core_count
 
 
+def read_node_record():
+    """Return this computer's identity and resources as one dictionary.
+
+    RAM is reported in bytes. The node ID still comes from ~/.kos/node_id.
+    """
+    node_id = load_or_create_node_id()
+    hostname = read_hostname()
+    _interface_name, ip_address = read_local_ip_address()
+    if not isinstance(hostname, str) or hostname.strip() == "":
+        raise OSError("This computer did not report a hostname.")
+    if not isinstance(ip_address, str) or ip_address.strip() == "":
+        raise OSError("This computer has no usable IPv4 address.")
+
+    memory = read_memory()
+    operating_system = read_operating_system()
+    for field in ("system", "release", "architecture"):
+        value = operating_system.get(field)
+        if not isinstance(value, str) or value.strip() == "":
+            raise OSError(f"The operating system did not report {field}.")
+    if type(memory.total) is not int or memory.total <= 0:
+        raise OSError("The operating system did not report total RAM.")
+    if type(memory.available) is not int or memory.available < 0:
+        raise OSError("The operating system did not report available RAM.")
+
+    return {
+        "node_id": node_id,
+        "hostname": hostname,
+        "ip_address": ip_address,
+        "cpu_cores": read_cpu_core_count(),
+        "ram_total_bytes": memory.total,
+        "ram_available_bytes": memory.available,
+        "os": operating_system["system"],
+        "os_release": operating_system["release"],
+        "architecture": operating_system["architecture"],
+    }
+
+
 def show_identity():
     node_id = load_or_create_node_id()
     hostname = read_hostname()

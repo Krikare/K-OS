@@ -1,11 +1,27 @@
-"""Connect to the worker and exchange a greeting."""
+"""Connect to one worker and register it in memory."""
 
 import socket
 import sys
 
+from protocol import (
+    PROTOCOL_VERSION,
+    MessageReader,
+    ProtocolError,
+    RegistrationRejected,
+    acceptance_message,
+    add_node,
+    rejection_message,
+    send_message,
+    validate_registration,
+)
+from resource_monitor import format_gibibytes
+
 
 DEFAULT_HOST = "192.168.252.3"
 PORT = 5050
+
+# This registry lives only until the Manager process exits.
+node_registry = {}
 
 
 def worker_host_from_arguments():
@@ -18,28 +34,50 @@ def worker_host_from_arguments():
     raise SystemExit(1)
 
 
-def receive_message(connection):
-    """Read one line of text. A newline marks the end of the message."""
-    chunks = []
-    while True:
-        chunk = connection.recv(1024)
-        if not chunk:
-            break
-        chunks.append(chunk)
-        if b"\n" in chunk:
-            break
-
-    received = b"".join(chunks)
-    if b"\n" not in received:
-        print("The connection closed before a complete message arrived.")
-        raise SystemExit(1)
-
-    line = received.split(b"\n", 1)[0]
+def register_worker(connection, registry):
+    """Ask the Worker to register, then store it when the data is valid."""
+    send_message(
+        connection,
+        {
+            "type": "register_request",
+            "protocol_version": PROTOCOL_VERSION,
+        },
+    )
+    reader = MessageReader(connection)
     try:
-        return line.decode("utf-8")
-    except UnicodeDecodeError:
-        print("The message was not valid UTF-8 text.")
+        message = reader.read_message()
+        node = validate_registration(message)
+        add_node(registry, node)
+    except (ProtocolError, RegistrationRejected) as error:
+        send_rejection(connection, str(error))
         raise SystemExit(1)
+
+    send_message(connection, acceptance_message(node["node_id"]))
+    print_registration_report(node)
+
+
+def send_rejection(connection, reason):
+    """Tell the Worker the registration was refused, when the socket still works."""
+    print("Registration rejected")
+    print(f"Reason: {reason}")
+    try:
+        send_message(connection, rejection_message(reason))
+    except (OSError, ProtocolError):
+        print("The rejection could not be sent because the connection had closed.")
+
+
+def print_registration_report(node):
+    """Print the stored registration in a form that is easy to read."""
+    print("Registration accepted")
+    print(f"Node ID: {node['node_id']}")
+    print(f"Hostname: {node['hostname']}")
+    print(f"IP address: {node['ip_address']}")
+    print(f"CPU cores: {node['cpu_cores']}")
+    print(f"RAM total: {format_gibibytes(node['ram_total_bytes'])}")
+    print(f"RAM available: {format_gibibytes(node['ram_available_bytes'])}")
+    print(f"Operating system: {node['os']}")
+    print(f"OS release: {node['os_release']}")
+    print(f"Architecture: {node['architecture']}")
 
 
 def main():
@@ -50,10 +88,7 @@ def main():
     try:
         client_socket.connect((worker_host, PORT))
         print(f"Connected to {worker_host}:{PORT}")
-        client_socket.sendall("Hello Worker\n".encode("utf-8"))
-        print("Sent: Hello Worker")
-        reply = receive_message(client_socket)
-        print(f"Received: {reply}")
+        register_worker(client_socket, node_registry)
     except KeyboardInterrupt:
         print("\nManager stopped.")
     except ConnectionRefusedError:
@@ -63,6 +98,9 @@ def main():
         raise SystemExit(1)
     except TimeoutError:
         print("The worker did not answer within 5 seconds.")
+        raise SystemExit(1)
+    except ProtocolError as error:
+        print(f"Registration failed: {error}")
         raise SystemExit(1)
     except OSError as error:
         print(f"Could not talk to the worker: {error}")
