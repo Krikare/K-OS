@@ -10,20 +10,15 @@ KOS is a distributed computing platform. The current work is a Python Manager an
 4. A TCP message between two programs on one machine, then between `kos-dev` and `kos-worker`.
 5. Registration of a Worker's node record with versioned, newline-delimited JSON.
 6. A Manager that stays running, accepts many Workers at once, and keeps those records in memory.
-7. Worker heartbeats every 5 seconds, a Manager health check every second, and offline marking after 15 seconds of silence. An offline node can register again. A Manager restart leaves an empty registry, and the Worker registers when it is told the ID is unknown.
-
-Milestone 10, the heartbeat work, is in the working tree. It has automated tests. It has not yet been checked by hand on the two virtual machines, and it is not committed.
+7. Milestone 10: worker heartbeats every 5 seconds, a Manager health check every second, and offline marking after 15 seconds of silence. An offline node can register again with the same ID. A Manager restart leaves an empty registry, and the Worker registers when it is told the ID is unknown. This was checked by hand on `kos-dev` and `kos-worker`. The change is in the working tree and is not committed yet.
 
 ## Next
 
-These are not started. Each one needs its own design before code is written.
+Milestone 11 is Dynamic Resource Monitoring. It has not been started.
 
-1. Let a user submit a piece of work to the Manager.
-2. Let the Manager choose an online Worker and send that work.
-3. Let the Worker run it and return a result.
-4. Keep results somewhere that survives a Manager restart.
+After that, the task path is still ahead: submit work to the Manager, choose an online Worker, return a result, and keep results across a Manager restart. Each of those needs its own design before code is written.
 
-Later, and only after tasks work in the lab: authentication, finding Managers without a typed address, and a path between networks. Those are out of scope until the task path exists.
+Later, and only after tasks work in the lab: authentication, finding Managers without a typed address, and a path between networks. Those stay out of scope until the task path exists.
 
 ## Not planned for the current engine
 

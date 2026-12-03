@@ -38,7 +38,7 @@ Worker client                      Manager server
 
 A heartbeat answers one question: has this node ID contacted the Manager recently? Online means the last accepted registration or heartbeat is less than 15 seconds old, measured with `time.monotonic()` on the Manager. It does not mean the CPU is idle, the disk is healthy, or the Worker can run a task.
 
-Milestone 10 is implemented. Manual checks on the two virtual machines are still to be done, and this change is not committed yet.
+Milestone 10 is implemented and checked by hand on `kos-dev` and `kos-worker`. Those checks covered normal heartbeats, offline detection, recovery with the same node ID, re-registration after a Manager restart, separate health tracking for two Workers, rejection of a duplicate registration while the node is online, and a clean shutdown that frees port 5050 so heartbeats continue after the Manager starts again. This change is not committed yet.
 
 Milestone 9 was implemented, checked by hand on `kos-dev` and `kos-worker`, and committed.
 
