@@ -4,6 +4,7 @@ import json
 import socket
 import sys
 import threading
+import time
 import unittest
 import uuid
 from pathlib import Path
@@ -12,7 +13,13 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from manager import open_listening_socket, serve, snapshot_registry  # noqa: E402
+from manager import (  # noqa: E402
+    health_monitor,
+    open_listening_socket,
+    serve,
+    shutdown_manager,
+    snapshot_registry,
+)
 from protocol import (  # noqa: E402
     MAX_MESSAGE_BYTES,
     MessageReader,
@@ -63,16 +70,37 @@ def sample_node():
 
 
 class RunningManager:
-    """A Manager accept loop on an unused localhost port."""
+    """A Manager accept loop on an unused localhost port.
 
-    def __init__(self, client_timeout=2):
+    The health thread is running, but its offline threshold is far away so a
+    slow test does not turn a fresh registration into a recovery.
+    """
+
+    def __init__(self, client_timeout=2, clock=None, offline_after=3600, health_interval=1):
         self.registry = {}
         self.lock = threading.Lock()
         self.threads = []
+        self.handlers = []
+        self.threads_lock = threading.Lock()
+        self.connections = set()
+        self.connections_lock = threading.Lock()
         self.started = threading.Condition()
         self.stop_event = threading.Event()
+        self.clock = time.monotonic if clock is None else clock
         self.server = open_listening_socket("127.0.0.1", 0)
         self.port = self.server.getsockname()[1]
+        self.health_thread = threading.Thread(
+            target=health_monitor,
+            args=(self.registry, self.lock, self.stop_event),
+            kwargs={
+                "clock": self.clock,
+                "offline_after": offline_after,
+                "interval": health_interval,
+            },
+            name="health-monitor",
+            daemon=False,
+        )
+        self.health_thread.start()
         self.serve_thread = threading.Thread(
             target=serve,
             args=(self.server, self.registry, self.lock, self.threads),
@@ -80,35 +108,43 @@ class RunningManager:
                 "client_timeout": client_timeout,
                 "stop_event": self.stop_event,
                 "on_handler_started": self._handler_started,
+                "clock": self.clock,
+                "connections": self.connections,
+                "connections_lock": self.connections_lock,
+                "threads_lock": self.threads_lock,
             },
         )
         self.serve_thread.start()
 
     def _handler_started(self, handler):
         with self.started:
+            self.handlers.append(handler)
             self.started.notify_all()
 
     def wait_for_handlers(self, count):
         with self.started:
-            while len(self.threads) < count:
+            while len(self.handlers) < count:
                 if not self.started.wait(2):
                     raise AssertionError(
-                        f"Expected {count} registration handlers, saw {len(self.threads)}."
+                        f"Expected {count} handlers, saw {len(self.handlers)}."
                     )
-            return list(self.threads)
+            return list(self.handlers)
 
     def snapshot(self):
         return snapshot_registry(self.registry, self.lock)
 
     def stop(self):
-        self.stop_event.set()
-        self.serve_thread.join(timeout=2)
-        try:
-            self.server.close()
-        except OSError:
-            pass
-        for handler in list(self.threads):
-            handler.join(timeout=2)
+        shutdown_manager(
+            self.stop_event,
+            self.server,
+            self.threads,
+            self.threads_lock,
+            self.connections,
+            self.connections_lock,
+            health_thread=self.health_thread,
+            serve_thread=self.serve_thread,
+            join_timeout=2,
+        )
 
 
 class MessageReaderTests(unittest.TestCase):
@@ -398,7 +434,8 @@ class ManagerServerTests(unittest.TestCase):
         port = self.manager.port
         self.manager.stop()
         self.assertFalse(self.manager.serve_thread.is_alive())
-        for handler in self.manager.threads:
+        self.assertFalse(self.manager.health_thread.is_alive())
+        for handler in self.manager.handlers:
             self.assertFalse(handler.is_alive())
         self.assertIn(node["node_id"], self.manager.snapshot())
         rebound = open_listening_socket("127.0.0.1", port)
