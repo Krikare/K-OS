@@ -2,7 +2,7 @@
 
 KOS (Karthik Operating System) is a long-term project to build a distributed computing operating system.
 
-The current prototype is a Python program. A Manager process stays running. Workers register, then send a short heartbeat every few seconds so the Manager can tell which computers have checked in recently. There is no task execution yet.
+The current prototype is a Python program. A Manager process stays running. Workers register, then send a short heartbeat every few seconds. A heartbeat can also carry the guest's latest CPU, RAM, and disk sample. There is no task execution yet.
 
 Python is the language for the first distributed computing engine. C and C++ stay in this folder for a future kernel and for low-level system work.
 
@@ -25,8 +25,8 @@ Worker client                      Manager server
     |  wait 5 seconds                   |
     |  TCP connect :5050                |
     |---------------------------------->|
-    |  heartbeat (node id only)         |
-    |---------------------------------->|  refresh last_seen
+    |  heartbeat, optional resources    |
+    |---------------------------------->|  refresh last_seen and maybe sample
     |  heartbeat_ack accepted           |
     |<----------------------------------|
     |  close, then repeat               |
@@ -36,9 +36,11 @@ Worker client                      Manager server
     |                                   |  keep the record
 ```
 
-A heartbeat answers one question: has this node ID contacted the Manager recently? Online means the last accepted registration or heartbeat is less than 15 seconds old, measured with `time.monotonic()` on the Manager. It does not mean the CPU is idle, the disk is healthy, or the Worker can run a task.
+A heartbeat answers whether this node ID has contacted the Manager recently. Online means the last accepted registration or heartbeat is less than 15 seconds old, measured with `time.monotonic()` on the Manager. A resource sample has its own time, `resources_seen`. The sample is fresh only while the node is online and that time is less than 15 seconds old. At 15 seconds it is stale. A node can be online with no sample, or with a stale one.
 
-Milestone 10 is implemented and checked by hand on `kos-dev` and `kos-worker`. Those checks covered normal heartbeats, offline detection, recovery with the same node ID, re-registration after a Manager restart, separate health tracking for two Workers, rejection of a duplicate registration while the node is online, and a clean shutdown that frees port 5050 so heartbeats continue after the Manager starts again. This change is not committed yet.
+Milestone 10 is implemented, checked by hand on `kos-dev` and `kos-worker`, and committed. Those checks covered normal heartbeats, offline detection, recovery with the same node ID, re-registration after a Manager restart, separate health tracking for two Workers, rejection of a duplicate registration while the node is online, and a clean shutdown that frees port 5050 so heartbeats continue after the Manager starts again.
+
+Milestone 11 adds the optional resource sample on that same heartbeat. It is implemented. It has not been checked by hand on the virtual machines, and this change is not committed yet.
 
 Milestone 9 was implemented, checked by hand on `kos-dev` and `kos-worker`, and committed.
 
@@ -51,6 +53,7 @@ Milestone 9 was implemented, checked by hand on `kos-dev` and `kos-worker`, and 
 5. One-shot registration of a Worker's node record.
 6. A Manager that stays up, accepts many Workers, and keeps an in-memory registry.
 7. Heartbeats, offline detection, and registration again after the Manager has lost the record or marked the node offline.
+8. Optional CPU, RAM, and disk samples on those heartbeats, with a separate freshness time.
 
 `kos-dev` and `kos-worker` are Ubuntu virtual machines. The Mac folder is shared into both at `/home/ubuntu/KOS`.
 
@@ -68,6 +71,7 @@ Milestone 9 was implemented, checked by hand on `kos-dev` and `kos-worker`, and 
 - `include/kos/` is reserved for later C++ headers.
 - `tests/test_registration.py` checks message framing, registration, and the accept loop.
 - `tests/test_heartbeat.py` checks heartbeats, offline detection, recovery, and shutdown.
+- `tests/test_resources.py` checks resource samples, validation, and freshness.
 - `docs/roadmap.md` says what is done and what is planned next.
 
 ## Worker lifecycle
@@ -107,13 +111,21 @@ Registration:
 
 The node object also includes IP address, CPU count, RAM in bytes, operating system, kernel release, and architecture.
 
-Heartbeat:
+Heartbeat without a sample:
 
 ```json
 {"type": "heartbeat", "protocol_version": 1, "node_id": "..."}
 ```
 
-The heartbeat does not include CPU, RAM, or a time chosen by the Worker. The Manager writes `last_seen` from its own monotonic clock when it accepts the message.
+Heartbeat with a sample:
+
+```json
+{"type": "heartbeat", "protocol_version": 1, "node_id": "...", "resources": {"cpu_percent": 12.5, "ram_total_bytes": 1000, "ram_available_bytes": 700, "ram_percent": 30.0, "disk_total_bytes": 10000, "disk_free_bytes": 9000, "disk_percent": 40.0}}
+```
+
+The seven fields are whole-guest CPU percent, RAM total and available bytes, RAM percent, root-disk total and free bytes, and the disk percent reported by `psutil`. The Worker does not send its own timestamp. The Manager writes `last_seen` and, when the sample is valid, `resources_seen` from its own monotonic clock.
+
+`resources` may be left out. That heartbeat still counts as liveness and does not erase a sample already stored. A present sample must contain every field. A partial or invalid sample rejects the whole heartbeat and does not change the registry. The Worker checks a sample locally and omits it instead of sending a bad one.
 
 Replies:
 
@@ -137,7 +149,25 @@ The health thread shares the Manager's stop flag. About once a second it takes t
 
 All inserts, heartbeat updates, offline changes, and snapshots take the same lock. The clock used for `last_seen` is read while that lock is held, and a heartbeat never moves `last_seen` backward. Sending and receiving stay outside the lock. A snapshot is a copy, so changing the copy does not change the live record.
 
-These timings are named constants in `src/manager.py` and `src/worker.py`: heartbeat and retry are 5 seconds, the offline threshold is 15 seconds, and the health check period is 1 second.
+These timings are named constants in `src/manager.py` and `src/worker.py`: heartbeat and retry are 5 seconds, the offline threshold is 15 seconds, resource samples are stale at 15 seconds, and the health check period is 1 second.
+
+## Resource samples
+
+The Worker reads the sample on the same thread that sends heartbeats. It does not open another socket.
+
+CPU percent uses `psutil.cpu_percent(interval=None)`, which does not block. The first call only starts a baseline and is thrown away, even when it is 0. After the normal 5-second wait, the next call is the first real measurement. A later 0% means the guest was idle. The standalone resource monitor still measures CPU over one second. That blocking read is not used on the heartbeat path.
+
+RAM available is the memory that can be given to programs without swapping. On Linux, memory counted as free is often small because the kernel uses spare RAM as cache, and that cache can be released. The sample therefore sends `ram_available_bytes`. RAM total is included so the sample can be checked on its own. The RAM figures stored at registration stay a snapshot from that moment.
+
+The numbers describe the Ubuntu guest the Worker is running on, not the Mac that hosts the virtual machine, and not the Worker process alone. Disk figures come from `/` on that guest, through the existing disk reader. `disk_percent` is the value `psutil` reports. It is not recomputed from free space, because a Linux filesystem can reserve blocks.
+
+If `psutil` or the operating system cannot read a sample, or the sample fails the same checks the Manager uses, the Worker prints the problem, sends a heartbeat with only the node ID, and tries again next time. That failure does not stop the heartbeat loop.
+
+The Manager keeps one latest sample per node. It does not keep a history. `resources_seen` is when the Manager accepted the sample, not when the Worker collected it. All registry updates, including the sample copy, happen under the existing lock. A snapshot copies the nested sample, so changing the copy does not change the live record.
+
+A new registration, including recovery after offline, stores no dynamic sample. The next valid measurement heartbeat fills it. When the node goes offline, the last sample stays in memory and is not fresh. A plain heartbeat updates liveness and leaves the sample alone. An unknown node ID still creates nothing.
+
+The health thread logs once when a stored sample becomes stale while the node is still online. That log is only a notice. Freshness is calculated from the online status, the sample, and `resources_seen`.
 
 ## Duplicate registration and recovery
 
@@ -203,13 +233,25 @@ python3 -m compileall src tests
 python3 -m unittest discover -s tests -v
 ```
 
-These tests use localhost and a free port. Health checks use a stand-in clock, so the suite does not wait 15 seconds. They do not need a second virtual machine.
+These tests use localhost and a free port. Health checks use a stand-in clock, and resource tests use fixed samples, so the suite does not wait 15 seconds or depend on the machine's live CPU. They do not need a second virtual machine.
+
+To watch a real CPU change, start the Manager on `kos-dev` and the Worker on `kos-worker`, then run this on `kos-worker` for about 20 seconds:
+
+```bash
+python3 -c 'import time; end = time.time() + 20
+while time.time() < end:
+    pass'
+```
+
+The Manager's CPU percentage for that Worker should rise, then fall after the loop ends. This check has not been run yet.
 
 ## Known limits
 
 - The registry disappears when the Manager exits.
-- Online only means a recent registration or heartbeat arrived.
-- Heartbeats do not refresh CPU or RAM. Those values change only when a node registers again.
+- Online only means a recent registration or heartbeat arrived. It does not mean the latest CPU, RAM, or disk sample is fresh.
+- The Manager keeps the latest resource sample only. Registration RAM is a separate snapshot.
+- Samples describe the Ubuntu guest and its root filesystem. They do not describe the Mac host or the Worker process alone.
+- `resources_seen` is the time the Manager accepted a sample.
 - There is no login, token, or check that the sender owns the node ID.
 - The programs do not discover each other. The Worker is given the Manager's address.
 - They are not set up to meet across the public internet.

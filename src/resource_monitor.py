@@ -21,6 +21,36 @@ def read_cpu_usage_percent():
     return psutil.cpu_percent(interval=1)
 
 
+def prime_cpu_usage_measurement():
+    """Start a non-blocking CPU baseline and discard that first reading.
+
+    The value returned by this call is not a measurement. The next
+    non-blocking read is the first real percentage.
+    """
+    psutil.cpu_percent(interval=None)
+
+
+def read_resource_sample():
+    """Read the guest's CPU, RAM, and root disk as one sample.
+
+    The CPU figure is the change since the previous non-blocking read.
+    Call prime_cpu_usage_measurement first and discard that result.
+    A later call is a real measurement, including a genuine 0%.
+    """
+    memory = read_memory()
+    disk = read_disk()
+    cpu_percent = psutil.cpu_percent(interval=None)
+    return {
+        "cpu_percent": cpu_percent,
+        "ram_total_bytes": memory.total,
+        "ram_available_bytes": memory.available,
+        "ram_percent": memory.percent,
+        "disk_total_bytes": disk.total,
+        "disk_free_bytes": disk.free,
+        "disk_percent": disk.percent,
+    }
+
+
 def read_memory():
     """Return the operating system's memory figures."""
     return psutil.virtual_memory()

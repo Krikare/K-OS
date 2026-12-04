@@ -14,6 +14,7 @@ import time
 
 from protocol import (
     CODE_INVALID,
+    STATUS_ONLINE,
     MessageReader,
     ProtocolError,
     RegistrationRejected,
@@ -25,6 +26,8 @@ from protocol import (
     mark_offline_workers,
     note_heartbeat,
     rejection_message,
+    resources_are_fresh,
+    resources_from_heartbeat,
     send_message,
     validate_heartbeat,
     validate_registration,
@@ -43,6 +46,8 @@ LISTEN_TIMEOUT_SECONDS = 0.2
 # accepted registration or heartbeat. The health thread looks about once a second.
 OFFLINE_AFTER_SECONDS = 15
 HEALTH_CHECK_INTERVAL_SECONDS = 1
+# A stored sample is stale at this age even when heartbeats are still arriving.
+RESOURCE_STALE_AFTER_SECONDS = 15
 SHUTDOWN_JOIN_SECONDS = CLIENT_TIMEOUT_SECONDS + 1
 
 # Registered nodes stay here until this process exits. Offline nodes stay too.
@@ -65,10 +70,42 @@ def open_listening_socket(host, port):
     return server_socket
 
 
+def copy_record(record):
+    """Copy one registry record, including its nested resource sample."""
+    copied = dict(record)
+    resources = record.get("resources")
+    if isinstance(resources, dict):
+        copied["resources"] = dict(resources)
+    return copied
+
+
 def snapshot_registry(registry, lock):
     """Copy the registry while holding the lock. Callers can read the copy freely."""
     with lock:
-        return {node_id: dict(record) for node_id, record in registry.items()}
+        return {node_id: copy_record(record) for node_id, record in registry.items()}
+
+
+def resource_stale_notices(registry, now, stale_after, already_logged):
+    """Return hostnames whose sample just became stale.
+
+    already_logged only stops the same notice from printing every second.
+    Freshness itself comes from resources_are_fresh.
+    """
+    currently_stale = set()
+    notices = []
+    for node_id, record in registry.items():
+        if record.get("status") != STATUS_ONLINE:
+            continue
+        if not isinstance(record.get("resources"), dict):
+            continue
+        if resources_are_fresh(record, now, stale_after):
+            continue
+        currently_stale.add(node_id)
+        if node_id not in already_logged:
+            notices.append((node_id, record.get("hostname", node_id)))
+    already_logged.clear()
+    already_logged.update(currently_stale)
+    return notices
 
 
 def scan_worker_health(registry, lock, clock, offline_after):
@@ -93,14 +130,28 @@ def health_monitor(
     """
     if clock is None:
         clock = time.monotonic
+    logged_stale = set()
     print("[KOS Manager] Health monitoring started")
     print(f"[KOS Manager] Offline threshold: {offline_after:g} seconds")
+    print(
+        "[KOS Manager] Resource measurements stay fresh for "
+        f"{RESOURCE_STALE_AFTER_SECONDS:g} seconds"
+    )
     while not stop_event.is_set():
         if stop_event.wait(interval):
             break
         changed = scan_worker_health(registry, lock, clock, offline_after)
         for _node_id, hostname in changed:
             print(f"[KOS Manager] Worker status changed: {hostname} -> OFFLINE")
+        with lock:
+            notices = resource_stale_notices(
+                registry,
+                clock(),
+                RESOURCE_STALE_AFTER_SECONDS,
+                logged_stale,
+            )
+        for _node_id, hostname in notices:
+            print(f"[KOS Manager] Resource measurements stale: {hostname}")
 
 
 def prune_finished_handlers(threads, threads_lock):
@@ -221,7 +272,7 @@ def handle_registration(connection, message, registry, lock, clock):
             now = clock()
             outcome = add_node(registry, node, now)
             registered_count = len(registry)
-            stored = dict(registry[node["node_id"]])
+            stored = copy_record(registry[node["node_id"]])
     except RegistrationRejected as error:
         send_rejection(connection, str(error), error.code)
         return
@@ -238,14 +289,20 @@ def handle_heartbeat(connection, message, registry, lock, clock):
     """Record a heartbeat. An unknown node ID does not create a record."""
     try:
         node_id = validate_heartbeat(message)
+        resources = resources_from_heartbeat(message)
     except ProtocolError as error:
         send_heartbeat_rejection(connection, str(error))
         return
 
     with lock:
         now = clock()
-        known = note_heartbeat(registry, node_id, now)
-        hostname = registry[node_id]["hostname"] if known else None
+        known = note_heartbeat(registry, node_id, now, resources)
+        hostname = None
+        logged_resources = None
+        if known:
+            hostname = registry[node_id]["hostname"]
+            if resources is not None and registry[node_id].get("resources_seen") == now:
+                logged_resources = dict(registry[node_id]["resources"])
 
     try:
         if known:
@@ -257,9 +314,27 @@ def handle_heartbeat(connection, message, registry, lock, clock):
         return
 
     if known:
-        print(f"[KOS Manager] Heartbeat received: {hostname}")
+        print_heartbeat(hostname, logged_resources)
     else:
         print(f"[KOS Manager] Heartbeat from an unregistered node: {node_id}")
+
+
+def print_heartbeat(hostname, resources):
+    """Print one line for a heartbeat. Numbers appear only for a new sample."""
+    if resources is None:
+        print(
+            f"[KOS Manager] Heartbeat received: {hostname} "
+            "(no new resource measurements)"
+        )
+        return
+    print(
+        f"[KOS Manager] Heartbeat received: {hostname} "
+        f"CPU {resources['cpu_percent']:.1f}% | "
+        f"RAM available {format_gibibytes(resources['ram_available_bytes'])} | "
+        f"RAM used {resources['ram_percent']:.1f}% | "
+        f"Disk free {format_gibibytes(resources['disk_free_bytes'])} | "
+        f"Disk used {resources['disk_percent']:.1f}%"
+    )
 
 
 def serve(

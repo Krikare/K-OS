@@ -10,6 +10,7 @@ prove who the sender is. Knowing a node ID is enough to refresh that record.
 """
 
 import json
+import math
 import time
 import uuid
 
@@ -87,13 +88,30 @@ def registration_message(node):
     }
 
 
-def heartbeat_message(node_id):
-    """Build a heartbeat. It carries the node ID and nothing that changes quickly."""
-    return {
+RESOURCE_FIELDS = (
+    "cpu_percent",
+    "ram_total_bytes",
+    "ram_available_bytes",
+    "ram_percent",
+    "disk_total_bytes",
+    "disk_free_bytes",
+    "disk_percent",
+)
+
+# ram_percent may differ slightly from the byte ratio because of rounding.
+RAM_PERCENT_TOLERANCE = 1.0
+
+
+def heartbeat_message(node_id, resources=None):
+    """Build a heartbeat. Resources are optional and carry the latest sample."""
+    message = {
         "type": "heartbeat",
         "protocol_version": PROTOCOL_VERSION,
         "node_id": node_id,
     }
+    if resources is not None:
+        message["resources"] = resources
+    return message
 
 
 def heartbeat_acceptance_message(node_id):
@@ -215,8 +233,8 @@ def validate_registration(message):
 def validate_heartbeat(message):
     """Check a heartbeat. Return the node ID when the message is valid.
 
-    A heartbeat does not carry CPU, RAM, or a client clock. The Manager records
-    its own time when it accepts the message.
+    resources may be absent. When it is present, it must be a complete valid
+    sample. The Manager records its own time when it accepts the message.
     """
     if not isinstance(message, dict):
         raise ProtocolError("The message was not a JSON object.")
@@ -225,7 +243,81 @@ def validate_heartbeat(message):
     _require_supported_version(message)
     node_id = _require_text(message, "node_id")
     _require_uuid(node_id)
+    resources_from_heartbeat(message)
     return node_id
+
+
+def resources_from_heartbeat(message):
+    """Return a copy of a valid sample, or None when the heartbeat has none."""
+    if "resources" not in message:
+        return None
+    return validate_resources(message.get("resources"))
+
+
+def validate_resources(resources):
+    """Check one complete resource sample and return an independent copy.
+
+    disk_percent is psutil's own figure. It is not compared with
+    (total - free) / total, because Linux can reserve blocks that psutil's
+    free count does not include.
+    """
+    if not isinstance(resources, dict):
+        raise ProtocolError("resources must be a JSON object.")
+    missing = [field for field in RESOURCE_FIELDS if field not in resources]
+    if missing:
+        raise ProtocolError("The resource sample is missing: " + ", ".join(missing))
+
+    ram_total = _require_int(resources, "ram_total_bytes", minimum=1)
+    ram_available = _require_int(resources, "ram_available_bytes", minimum=0)
+    if ram_available > ram_total:
+        raise ProtocolError("ram_available_bytes must not exceed ram_total_bytes.")
+    disk_total = _require_int(resources, "disk_total_bytes", minimum=1)
+    disk_free = _require_int(resources, "disk_free_bytes", minimum=0)
+    if disk_free > disk_total:
+        raise ProtocolError("disk_free_bytes must not exceed disk_total_bytes.")
+
+    cpu_percent = _require_percent(resources, "cpu_percent")
+    ram_percent = _require_percent(resources, "ram_percent")
+    disk_percent = _require_percent(resources, "disk_percent")
+    try:
+        expected_ram_percent = (ram_total - ram_available) * 100 / ram_total
+        ram_percent_matches = (
+            math.isfinite(expected_ram_percent)
+            and abs(ram_percent - expected_ram_percent) <= RAM_PERCENT_TOLERANCE
+        )
+    except (OverflowError, ValueError):
+        ram_percent_matches = False
+    if not ram_percent_matches:
+        raise ProtocolError("ram_percent does not match the available RAM.")
+
+    return {
+        "cpu_percent": cpu_percent,
+        "ram_total_bytes": ram_total,
+        "ram_available_bytes": ram_available,
+        "ram_percent": ram_percent,
+        "disk_total_bytes": disk_total,
+        "disk_free_bytes": disk_free,
+        "disk_percent": disk_percent,
+    }
+
+
+def resources_are_fresh(record, now, stale_after):
+    """Return whether this node's sample is recent enough to trust.
+
+    Online, a stored sample, and an age below stale_after are all required.
+    At exactly stale_after seconds the sample is stale. This does not look at
+    log-only bookkeeping.
+    """
+    if not isinstance(record, dict) or record.get("status") != STATUS_ONLINE:
+        return False
+    if not isinstance(record.get("resources"), dict):
+        return False
+    seen = record.get("resources_seen")
+    if type(seen) not in (int, float) or isinstance(seen, bool):
+        return False
+    if not math.isfinite(now) or not math.isfinite(seen):
+        return False
+    return (now - seen) < stale_after
 
 
 def validate_register_ack(message, node_id):
@@ -269,6 +361,9 @@ def add_node(registry, node, now=None):
             code=CODE_ALREADY_ONLINE,
         )
     record = dict(node)
+    # A registration is not a dynamic sample, even if the client added one.
+    record.pop("resources", None)
+    record.pop("resources_seen", None)
     # The Manager's clock wins, even if the client included its own timestamp.
     record["last_seen"] = now
     record["status"] = STATUS_ONLINE
@@ -278,20 +373,32 @@ def add_node(registry, node, now=None):
     return "recovered"
 
 
-def note_heartbeat(registry, node_id, now):
+def note_heartbeat(registry, node_id, now, resources=None):
     """Refresh a known node. Unknown IDs are not added.
 
-    last_seen never moves backward. The caller must hold the registry lock
-    and should sample monotonic time while holding that lock.
+    last_seen and resources_seen never move backward. A heartbeat without
+    resources leaves the previous sample in place. The caller must hold the
+    registry lock and should sample monotonic time while holding that lock.
     """
     record = registry.get(node_id)
     if record is None:
         return False
     last_seen = record.get("last_seen")
-    if type(last_seen) not in (int, float) or now >= last_seen:
+    if _time_is_missing_or_older(last_seen, now):
         record["last_seen"] = now
     record["status"] = STATUS_ONLINE
+    if resources is not None:
+        resources_seen = record.get("resources_seen")
+        if _time_is_missing_or_older(resources_seen, now):
+            record["resources"] = dict(resources)
+            record["resources_seen"] = now
     return True
+
+
+def _time_is_missing_or_older(previous, now):
+    if isinstance(previous, bool) or type(previous) not in (int, float):
+        return True
+    return now >= previous
 
 
 def mark_offline_workers(registry, now, offline_after):
@@ -341,4 +448,17 @@ def _require_int(node, field, minimum):
     value = node.get(field)
     if type(value) is not int or value < minimum:
         raise ProtocolError(f"{field} must be an integer of at least {minimum}.")
+    return value
+
+
+def _require_percent(data, field):
+    value = data.get(field)
+    if isinstance(value, bool) or type(value) not in (int, float):
+        raise ProtocolError(f"{field} must be a number from 0 through 100.")
+    try:
+        finite = math.isfinite(value)
+    except (OverflowError, ValueError):
+        finite = False
+    if not finite or value < 0 or value > 100:
+        raise ProtocolError(f"{field} must be a finite number from 0 through 100.")
     return value
